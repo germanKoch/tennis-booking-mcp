@@ -1,4 +1,4 @@
-"""MCP server for tennis court booking via Tallanto API."""
+"""MCP server for tennis court booking via Tallanto API (T14 club)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,8 @@ from datetime import date, datetime, timedelta
 
 from mcp.server.fastmcp import FastMCP
 
-from tennis_booking_mcp.models import BookingStatus
 from tennis_booking_mcp.tallanto import TallantoClient, TallantoError
 
-# All logging to stderr (critical for stdio transport)
 logging.basicConfig(
     level=logging.INFO,
     stream=sys.stderr,
@@ -22,7 +20,6 @@ logger = logging.getLogger(__name__)
 
 mcp = FastMCP("tennis-booking")
 
-# Singleton client — initialized lazily on first tool call
 _client: TallantoClient | None = None
 
 
@@ -31,221 +28,230 @@ def _get_client() -> TallantoClient:
     if _client is None:
         base_url = os.environ.get("TALLANTO_BASE_URL", "")
         username = os.environ.get("TALLANTO_USERNAME", "")
-        password_hash = os.environ.get("TALLANTO_PASSWORD_HASH", "")
-        if not base_url or not username or not password_hash:
+        password = os.environ.get("TALLANTO_PASSWORD", "")
+        server_token = os.environ.get("TALLANTO_SERVER_TOKEN", "")
+        if not base_url or not username or not password:
             raise TallantoError(
                 "Missing TALLANTO_BASE_URL, TALLANTO_USERNAME, "
-                "or TALLANTO_PASSWORD_HASH environment variables."
+                "or TALLANTO_PASSWORD environment variables."
             )
-        _client = TallantoClient(base_url, username, password_hash)
+        kwargs: dict = {
+            "base_url": base_url,
+            "username": username,
+            "password": password,
+        }
+        if server_token:
+            kwargs["server_token"] = server_token
+        _client = TallantoClient(**kwargs)
     return _client
 
 
+def _format_dt(dt_str: str) -> tuple[str, str]:
+    """Parse 'YYYY-MM-DD HH:MM:SS' → (day_display, time_HH:MM)."""
+    try:
+        dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+        weekdays = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+        wd = weekdays[dt.weekday()]
+        return f"{wd} {dt.strftime('%d.%m.%Y')}", dt.strftime("%H:%M")
+    except (ValueError, TypeError):
+        return dt_str, ""
+
+
+def _class_line(cls: dict) -> str:
+    """Format one class for display in a list."""
+    _, t_start = _format_dt(cls.get("date_start", ""))
+    _, t_end = _format_dt(cls.get("date_finish", ""))
+
+    name = cls.get("name", "")
+    seats = cls.get("remaining_seats", "?")
+    total = cls.get("number_seats", "?")
+    cid = cls.get("id", "")
+
+    employees = cls.get("most_class_employees") or {}
+    trainer = ", ".join(employees.values()) if employees else ""
+
+    line = f"  {t_start}-{t_end} | {name}"
+    if trainer:
+        line += f" | {trainer}"
+    line += f" | Мест: {seats}/{total}"
+    line += f"  [ID: {cid}]"
+    return line
+
+
 # ------------------------------------------------------------------
-# US1: list_available_slots
+# Tools
 # ------------------------------------------------------------------
 
 
 @mcp.tool()
 async def list_available_slots(date_str: str = "", days: int = 7) -> str:
-    """List available tennis court slots for a date range.
+    """Показать расписание занятий теннисного клуба Т14.
 
     Args:
-        date_str: Start date in YYYY-MM-DD format (default: today).
-        days: Number of days to search, 1-14 (default: 7).
+        date_str: Дата начала в формате YYYY-MM-DD (по умолчанию: сегодня).
+        days: Количество дней для просмотра, 1-14 (по умолчанию: 7).
     """
-    # Validate inputs
     if days < 1 or days > 14:
-        return "Error: days must be between 1 and 14."
+        return "Ошибка: количество дней должно быть от 1 до 14."
 
     try:
-        if date_str:
-            start = date.fromisoformat(date_str)
-        else:
-            start = date.today()
+        start = date.fromisoformat(date_str) if date_str else date.today()
     except ValueError:
-        return f"Error: Invalid date format '{date_str}'. Use YYYY-MM-DD."
-
-    if start > date.today() + timedelta(days=14):
-        return (
-            f"Error: Slots are only available for the next 14 days. "
-            f"Requested date {start.isoformat()} is beyond the booking window."
-        )
+        return f"Ошибка: неверный формат даты '{date_str}'. Используйте YYYY-MM-DD."
 
     end = start + timedelta(days=days - 1)
 
     try:
         client = _get_client()
-        slots = await client.get_schedule_classes(start, end)
+        classes = await client.list_classes(start.isoformat(), end.isoformat())
     except TallantoError as e:
-        return f"Error: {e}"
+        return f"Ошибка: {e}"
     except Exception:
-        logger.exception("Failed to list slots")
-        return "Error: Could not connect to booking system. Please try again later."
+        logger.exception("Failed to list classes")
+        return "Ошибка: не удалось подключиться к системе бронирования."
 
-    available = [s for s in slots if s.available]
-    if not available:
-        return f"No available slots found for {start.isoformat()} to {end.isoformat()}."
+    if not classes:
+        return f"Нет занятий с {start.isoformat()} по {end.isoformat()}."
 
-    # Group by day
-    days_map: dict[date, list] = {}
-    for slot in available:
-        days_map.setdefault(slot.date, []).append(slot)
+    # Group by date
+    by_day: dict[str, list[dict]] = {}
+    for cls in classes:
+        day = cls.get("date_start", "")[:10]
+        by_day.setdefault(day, []).append(cls)
 
-    lines = [f"Available slots for {start.isoformat()} to {end.isoformat()}:\n"]
-    for day in sorted(days_map):
-        day_name = day.strftime("%a %Y-%m-%d")
-        lines.append(f"{day_name}:")
-        for s in sorted(days_map[day], key=lambda x: (x.start_time, x.court_name)):
-            t = f"  {s.start_time.strftime('%H:%M')}-{s.end_time.strftime('%H:%M')}"
-            lines.append(
-                f"{t} | {s.court_name} | Свободно ({s.booked_count}/{s.capacity}) [ID: {s.id}]"
-            )
+    lines = [f"Расписание Т14 ({start.isoformat()} — {end.isoformat()}):\n"]
+    for day_key in sorted(by_day):
+        day_label, _ = _format_dt(day_key + " 00:00:00")
+        lines.append(f"{day_label}:")
+        for cls in sorted(by_day[day_key], key=lambda c: c.get("date_start", "")):
+            lines.append(_class_line(cls))
         lines.append("")
 
-    lines.append(f"Total: {len(available)} available slots found.")
+    lines.append(f"Всего: {len(classes)} занятий.")
     return "\n".join(lines)
 
 
-# ------------------------------------------------------------------
-# US2: book_court
-# ------------------------------------------------------------------
-
-
 @mcp.tool()
-async def book_court(slot_id: str) -> str:
-    """Book a specific court time slot.
+async def book_court(class_id: str, abonement_id: str = "") -> str:
+    """Записаться на занятие в теннисном клубе Т14.
 
     Args:
-        slot_id: The court slot ID (from list_available_slots output).
+        class_id: ID занятия (из вывода list_available_slots).
+        abonement_id: ID абонемента (необязательно, система выберет автоматически).
     """
     try:
         client = _get_client()
-        booking = await client.create_visit(slot_id)
+        result = await client.registration_to_class(class_id, abonement_id)
     except TallantoError as e:
-        error_msg = str(e)
-        # Try to suggest alternatives if slot is unavailable
-        if "no longer available" in error_msg.lower():
-            try:
-                slot = await client._get_slot_by_id(slot_id)
-                if slot:
-                    alts = await client.get_schedule_classes(slot.date, slot.date)
-                    alt_available = [s for s in alts if s.available and s.id != slot_id]
-                    if alt_available:
-                        alt_lines = [
-                            f"\nAlternative slots on {slot.date.strftime('%a %Y-%m-%d')}:"
-                        ]
-                        for a in alt_available:
-                            alt_lines.append(
-                                f"  {a.start_time.strftime('%H:%M')}-"
-                                f"{a.end_time.strftime('%H:%M')} | "
-                                f"{a.court_name} [ID: {a.id}]"
-                            )
-                        return f"Error: {e}" + "\n".join(alt_lines)
-            except Exception:
-                pass
-        return f"Error: {e}"
+        return f"Ошибка: {e}"
     except Exception:
-        logger.exception("Failed to book court")
-        return "Error: Could not connect to booking system. Please try again later."
+        logger.exception("Failed to book")
+        return "Ошибка: не удалось подключиться к системе бронирования."
 
-    # Get updated ticket info
-    ticket = await client.get_user_ticket()
-    ticket_info = ""
-    if ticket:
-        ticket_info = f"\n  Subscription: {ticket.name} (осталось {ticket.num_visit_left} посещений)"
+    name = result.get("name", "")
+    day, t_start = _format_dt(result.get("date_start", ""))
+    _, t_end = _format_dt(result.get("date_finish", ""))
+    status = result.get("most_class_contacts_status", "")
+    status_text = result.get("most_class_contacts_status_translated", status)
 
-    return (
-        f"Booking confirmed:\n"
-        f"  ID: {booking.id}\n"
-        f"  Date: {booking.date.strftime('%a %Y-%m-%d')}\n"
-        f"  Time: {booking.start_time.strftime('%H:%M')}-"
-        f"{booking.end_time.strftime('%H:%M')}\n"
-        f"  Court: {booking.court_name}"
-        f"{ticket_info}"
-    )
-
-
-# ------------------------------------------------------------------
-# US3: cancel_booking
-# ------------------------------------------------------------------
-
-
-@mcp.tool()
-async def cancel_booking(booking_id: str) -> str:
-    """Cancel an existing court booking.
-
-    Args:
-        booking_id: The booking ID (from get_my_bookings output).
-    """
-    try:
-        client = _get_client()
-        booking = await client.cancel_visit(booking_id)
-    except TallantoError as e:
-        return f"Error: {e}"
-    except Exception:
-        logger.exception("Failed to cancel booking")
-        return "Error: Could not connect to booking system. Please try again later."
-
-    ticket = await client.get_user_ticket()
-    ticket_info = ""
-    if ticket:
-        ticket_info = (
-            f"\n  Subscription visit restored "
-            f"(теперь осталось {ticket.num_visit_left} посещений)"
+    if status == "in-query":
+        return (
+            f"Вы записаны в очередь:\n"
+            f"  Занятие: {name}\n"
+            f"  Дата: {day}\n"
+            f"  Время: {t_start}-{t_end}\n"
+            f"  Статус: {status_text}"
         )
 
     return (
-        f"Booking cancelled:\n"
-        f"  ID: {booking.id}\n"
-        f"  Date: {booking.date.strftime('%a %Y-%m-%d')}\n"
-        f"  Time: {booking.start_time.strftime('%H:%M')}-"
-        f"{booking.end_time.strftime('%H:%M')}\n"
-        f"  Court: {booking.court_name}"
-        f"{ticket_info}"
+        f"Запись подтверждена:\n"
+        f"  Занятие: {name}\n"
+        f"  Дата: {day}\n"
+        f"  Время: {t_start}-{t_end}\n"
+        f"  Статус: {status_text}"
     )
 
 
-# ------------------------------------------------------------------
-# US4: get_my_bookings
-# ------------------------------------------------------------------
-
-
 @mcp.tool()
-async def get_my_bookings(include_past: bool = False) -> str:
-    """List your upcoming tennis court bookings.
+async def cancel_booking(class_id: str) -> str:
+    """Отменить запись на занятие в теннисном клубе Т14.
 
     Args:
-        include_past: Include past bookings from the last 7 days (default: false).
+        class_id: ID занятия (из вывода get_my_bookings).
     """
     try:
         client = _get_client()
-        bookings = await client.get_user_visits(include_past=include_past)
+        result = await client.de_registration_to_class(class_id)
     except TallantoError as e:
-        return f"Error: {e}"
+        return f"Ошибка: {e}"
+    except Exception:
+        logger.exception("Failed to cancel")
+        return "Ошибка: не удалось подключиться к системе бронирования."
+
+    name = result.get("name", "")
+    day, t_start = _format_dt(result.get("date_start", ""))
+    _, t_end = _format_dt(result.get("date_finish", ""))
+
+    return (
+        f"Запись отменена:\n"
+        f"  Занятие: {name}\n"
+        f"  Дата: {day}\n"
+        f"  Время: {t_start}-{t_end}"
+    )
+
+
+@mcp.tool()
+async def get_my_bookings() -> str:
+    """Показать мои записи на занятия в теннисном клубе Т14."""
+    try:
+        client = _get_client()
+        classes = await client.list_my_classes()
+    except TallantoError as e:
+        return f"Ошибка: {e}"
     except Exception:
         logger.exception("Failed to get bookings")
-        return "Error: Could not connect to booking system. Please try again later."
+        return "Ошибка: не удалось подключиться к системе бронирования."
 
-    ticket = await client.get_user_ticket()
-    ticket_info = ""
-    if ticket:
-        ticket_info = (
-            f"\nSubscription: {ticket.name} "
-            f"(осталось {ticket.num_visit_left} посещений, "
-            f"действует до {ticket.date_finish.isoformat()})"
-        )
+    if not classes:
+        return "У вас нет записей на ближайшие занятия."
 
-    if not bookings:
-        return f"No upcoming bookings found.{ticket_info}"
+    by_day: dict[str, list[dict]] = {}
+    for cls in classes:
+        day = cls.get("date_start", "")[:10]
+        by_day.setdefault(day, []).append(cls)
 
-    lines = ["Your upcoming bookings:\n"]
-    for i, b in enumerate(bookings, 1):
-        lines.append(
-            f"{i}. [ID: {b.id}] "
-            f"{b.date.strftime('%a %Y-%m-%d')} "
-            f"{b.start_time.strftime('%H:%M')}-{b.end_time.strftime('%H:%M')} | "
-            f"{b.court_name}"
-        )
-    lines.append(ticket_info)
+    lines = ["Ваши записи:\n"]
+    i = 1
+    for day_key in sorted(by_day):
+        day_label, _ = _format_dt(day_key + " 00:00:00")
+        lines.append(f"{day_label}:")
+        for cls in sorted(by_day[day_key], key=lambda c: c.get("date_start", "")):
+            _, t_start = _format_dt(cls.get("date_start", ""))
+            _, t_end = _format_dt(cls.get("date_finish", ""))
+            name = cls.get("name", "")
+            cid = cls.get("id", "")
+            status = cls.get("most_class_contacts_status_translated", "")
+
+            line = f"  {i}. {t_start}-{t_end} | {name}"
+            if status:
+                line += f" | {status}"
+            line += f"  [ID: {cid}]"
+            lines.append(line)
+            i += 1
+        lines.append("")
+
+    # Append subscription info
+    try:
+        abonements = await client.list_abonements()
+        if abonements:
+            lines.append("Абонементы:")
+            for ab in abonements:
+                tpl = ab.get("template_name", "")
+                finish = ab.get("finish_date", "")
+                left = ab.get("num_visit_left", "?")
+                vtype = ab.get("num_visit_type_translated", "посещений")
+                lines.append(f"  {tpl} — до {finish}, осталось {left} {vtype}")
+    except Exception:
+        pass
+
     return "\n".join(lines)

@@ -1,53 +1,37 @@
-"""Pydantic models for Tallanto API data."""
+"""Pydantic models for Tallanto v4_client API data.
+
+Note: The current implementation works with raw dicts from the API.
+These models are kept for reference and potential future use.
+"""
 
 from __future__ import annotations
-
-from datetime import date, datetime, time
-from enum import Enum
 
 from pydantic import BaseModel
 
 
-class BookingStatus(str, Enum):
-    CONFIRMED = "confirmed"
-    CANCELLED = "cancelled"
-    PENDING = "pending"
-
-
-class CourtSlot(BaseModel):
-    """A bookable time window on a specific court."""
-
-    id: str
-    date: date
-    start_time: time
-    end_time: time
-    court_name: str
-    court_id: str
-    available: bool
-    capacity: int
-    booked_count: int
-    teacher_name: str | None = None
-    subject: str | None = None
-
-
-class Booking(BaseModel):
-    """A confirmed reservation linking user to a court slot."""
-
-    id: str
-    slot_id: str
-    status: BookingStatus
-    date: date
-    start_time: time
-    end_time: time
-    court_name: str
-    created_at: datetime | None = None
-
-
-class Ticket(BaseModel):
-    """User's subscription/pass (read-only)."""
+class ClassSlot(BaseModel):
+    """A scheduled class (tennis court time slot) from list_classes."""
 
     id: str
     name: str
-    date_finish: date
-    num_visit_left: int
-    is_valid: bool
+    date_start: str  # "YYYY-MM-DD HH:MM:SS"
+    date_finish: str
+    status: str = "active"
+    cost: float = 0
+    subject_name: str | None = None
+    cource_name: str | None = None
+    number_seats: int = 0
+    remaining_seats: int = 0
+    most_class_employees: dict[str, str] = {}
+    filial: dict[str, str] | None = None
+    most_class_contacts_status: str | None = None
+
+
+class Abonement(BaseModel):
+    """User's subscription from list_abonements."""
+
+    id: str
+    template_name: str = ""
+    finish_date: str = ""
+    num_visit_left: float = 0
+    num_visit_type_translated: str = ""
