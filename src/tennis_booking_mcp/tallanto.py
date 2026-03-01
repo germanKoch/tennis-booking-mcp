@@ -1,7 +1,12 @@
-"""Tallanto v4_client API client for T14 tennis club."""
+"""Tallanto v4_client API client for T14 tennis club.
+
+Uses httpx sync client with asyncio.to_thread() because the async TLS
+handshake times out on certain server configurations (Hetzner → Tallanto).
+"""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -23,12 +28,15 @@ class TallantoAuthError(TallantoError):
 
 
 class TallantoClient:
-    """Async client for Tallanto v4_client REST API.
+    """Client for Tallanto v4_client REST API.
 
     The T14 app uses a custom Tallanto client API (v4_client), not the
     standard SugarCRM v4.1 admin API.  Auth is email + SHA1(password),
     returning a token that is combined with a per-school server token
     and sent as an X-Auth-Token header.
+
+    Uses sync httpx under the hood (via asyncio.to_thread) because the
+    async TLS handshake times out on Hetzner → Tallanto connections.
     """
 
     def __init__(
@@ -44,7 +52,7 @@ class TallantoClient:
         self.server_token = server_token
         self._auth_token: str | None = None
         self._client_id: str | None = None
-        self._http = httpx.AsyncClient(timeout=30)
+        self._http = httpx.Client(timeout=30)
 
     def _password_hash(self) -> str:
         """SHA1-hash the password (matching the mobile app's sha1.hash())."""
@@ -84,14 +92,15 @@ class TallantoClient:
     # Low-level transport
     # ------------------------------------------------------------------
 
-    async def _raw_request(
+    def _sync_post(
         self, method: str, rest_data: dict, use_auth: bool = False
-    ) -> dict | list:
+    ) -> httpx.Response:
+        """Perform a synchronous POST (called via asyncio.to_thread)."""
         headers: dict[str, str] = {}
         if use_auth and self._auth_token:
             headers["X-Auth-Token"] = self._auth_token
 
-        resp = await self._http.post(
+        return self._http.post(
             self.base_url,
             data={
                 "method": method,
@@ -100,6 +109,13 @@ class TallantoClient:
                 "rest_data": json.dumps(rest_data),
             },
             headers=headers,
+        )
+
+    async def _raw_request(
+        self, method: str, rest_data: dict, use_auth: bool = False
+    ) -> dict | list:
+        resp = await asyncio.to_thread(
+            self._sync_post, method, rest_data, use_auth
         )
 
         # Try to parse JSON even on error responses (API returns errors as JSON)
@@ -206,4 +222,4 @@ class TallantoClient:
         return result if isinstance(result, list) else []
 
     async def close(self) -> None:
-        await self._http.aclose()
+        self._http.close()
